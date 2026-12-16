@@ -5,7 +5,7 @@ textures, flat-shaded lighting (directional, point, rim, hemisphere
 ambient, emissive), particles, sphere collisions, and JSON scenes with
 behaviors. Everything is drawn with Usagi's 2D triangles.
 
-Version 0.1.0. Built on Usagi 1.3.3 (Lua 5.5).
+Version 0.2.0. Built on Usagi 1.3.3 (Lua 5.5).
 
 ## Setup
 
@@ -74,7 +74,8 @@ texture cache.
 | `particles.lua` | world-space particles, depth-sorted with the triangles |
 | `scene3d.lua` | scene: objects, lights, camera, systems, collisions, events, JSON loading, behavior registry |
 | `boot.lua` | start-up / per-frame helper for main.lua |
-| `statsoverlay.lua` | debug overlay (fps, triangles, lights, memory) |
+| `statsoverlay.lua` | debug overlay (fps, update/draw times by phase, triangles, lights, memory) |
+| `timing.lua` | frame timers behind the overlay's update/draw times |
 | `config.lua` | settings |
 | `sound.lua` | sfx panned by on-screen position |
 | `starfield.lua` | system: background stars |
@@ -82,6 +83,21 @@ texture cache.
 
 Registered by name for scene JSON: `move`, `rotate`, `bounce`, `wrap`,
 `despawn`, `starfield`.
+
+## Changes
+
+- **0.2.0**:
+  - Faster transform: `Object3d:getTriangles` is about 3× faster. It does
+    the math inline with no tables per vertex, keeps face normals with the
+    model, pools triangle entries, and skips objects that are entirely off
+    screen.
+  - Triangle entries now carry their screen corners as
+    `ax, ay, bx, by, cx, cy` (they used to be point tables `a`, `b`, `c`)
+    and are reused every frame. This only matters to code that builds or
+    reads draw-list entries itself.
+  - Stats overlay: update/draw times split by phase (`timing.lua`), and
+    the number of objects skipped as off screen.
+- **0.1.0**: first version, split out of Vertex Drift.
 
 ## Behaviors and systems
 

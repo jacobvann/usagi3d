@@ -144,6 +144,93 @@ local function finalColor(base, lr, lg, lb, er, eg, eb)
         (litChannel(base[3], lb) + eb) * 255)
 end
 
+---------------------------------------------------------------------------
+-- per-frame scratch space, shared by every object (they're drawn one at a
+-- time), so the hot loop below makes no tables: the transformed vertices
+-- go in flat arrays, and triangle entries come from a pool that's reused
+-- every frame (Scene3d:draw calls Object3d.beginFrame first).
+---------------------------------------------------------------------------
+
+local wx, wy, wz = {}, {}, {}        -- world position per vertex
+local sxs, sys, szs = {}, {}, {}     -- screen x, y and depth (false = behind near)
+
+local triPool = {}
+local triUsed = 0
+
+-- start a new frame: every pooled triangle entry is free again. The
+-- entries handed out last frame must no longer be in use (the renderer
+-- has drawn them).
+function Object3d.beginFrame()
+    triUsed = 0
+end
+
+-- a triangle entry from the pool, with the optional fields cleared
+local function newTri()
+    triUsed = triUsed + 1
+    local t = triPool[triUsed]
+    if t == nil then
+        t = {}
+        triPool[triUsed] = t
+    else
+        t.color, t.tint, t.emissive = nil, nil, nil
+        t.uvA, t.uvB, t.uvC = nil, nil, nil
+    end
+    return t
+end
+
+-- each face's outward unit normal in model space, worked out once per
+-- model and kept on the face (f.nx, f.ny, f.nz). Each frame only rotates
+-- it: rotation keeps lengths, so it stays a unit vector. A degenerate
+-- face gets 0, 0, 0 and is always culled.
+local function faceNormals(model)
+    if model.hasNormals then
+        return
+    end
+    local v = model.vertices
+    for _, f in ipairs(model.faces) do
+        local a, b, c = v[f[1]], v[f[2]], v[f[3]]
+        local ux, uy, uz = b.x - a.x, b.y - a.y, b.z - a.z
+        local qx, qy, qz = c.x - a.x, c.y - a.y, c.z - a.z
+        local nx = uy * qz - uz * qy
+        local ny = uz * qx - ux * qz
+        local nz = ux * qy - uy * qx
+        local len = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if len > 0 then
+            f.nx, f.ny, f.nz = nx / len, ny / len, nz / len
+        else
+            f.nx, f.ny, f.nz = 0, 0, 0
+        end
+    end
+    model.hasNormals = true
+end
+
+-- is this object's bounding sphere entirely off screen? Then none of its
+-- triangles can show and the whole object is skipped.
+-- Exact test against the view frustum: the screen's four edges are four
+-- planes through the camera (in camera space, the right edge is where
+-- x / z = halfW / f, i.e. f*x - halfW*z = 0). A sphere is wholly outside
+-- if its center is more than r beyond any one of them, or it's entirely
+-- behind the near plane. Never skips anything visible; a
+-- sphere just off a corner may still be drawn (harmless: its triangles
+-- are simply off screen).
+local function offScreen(self, camera)
+    local r = self:getRadius()
+    local d = self.position - camera.position
+    local x = Vec3.dot(d, camera.right)
+    local y = Vec3.dot(d, camera.up)
+    local z = Vec3.dot(d, camera.forward)
+    if z + r < camera.near then
+        return true                      -- wholly behind the near plane
+    end
+    local f = camera.f
+    local hw, hh = usagi.GAME_W / 2, usagi.GAME_H / 2
+    -- signed distance past each edge plane = (f*|x| - hw*z) / |(f, hw)|
+    local lenX = math.sqrt(f * f + hw * hw)
+    local lenY = math.sqrt(f * f + hh * hh)
+    return (f * math.abs(x) - hw * z) / lenX > r
+        or (f * math.abs(y) - hh * z) / lenY > r
+end
+
 -- project, cull and light this object, appending triangle entries to out
 --   lighting (built per object by Scene3d:draw; see dev/lights-spec.md):
 --     ambientSky, ambientGround  { r, g, b } floats; ambient for faces
@@ -154,12 +241,24 @@ end
 --                                toward the light) or "point" (position,
 --                                range)
 --     rim                        nil, or { unitDir, rgb, power, intensity }
---   counts (optional): { culled = n, clipped = n } - adds the triangles
---     skipped this call as back faces (culled) or for having a vertex
---     behind the near plane (clipped)
+--   counts (optional): { culled = n, clipped = n, offscreen = n } - adds
+--     the triangles skipped this call as back faces (culled) or for having
+--     a vertex behind the near plane (clipped), and objects skipped for
+--     being entirely off screen (offscreen)
+--
+-- Triangle entries (pooled: valid until the next Object3d.beginFrame):
+--   ax, ay, bx, by, cx, cy   screen corners
+--   depth                    average camera-space z (painter's sort key)
+--   color                    flat fill (nil for a textured face without Kd)
+--   uvA, uvB, uvC, tint, emissive   textured faces (see renderer.lua)
+--   alpha                    the object's alpha, or nil
 --
 -- per face:  light = ambient + sum(lightColor * max(0, n.dir) * intensity * falloff)
 --            color = base x light + emissive + rim glow   (clamped at the end)
+--
+-- Written for speed (it's most of a frame's Lua time): the transform is
+-- inlined as plain arithmetic, vertices go in scratch arrays, normals are
+-- precomputed per model, and triangle entries are pooled.
 function Object3d:getTriangles(camera, lighting, out, counts)
     out = out or {}
 
@@ -186,34 +285,66 @@ function Object3d:getTriangles(camera, lighting, out, counts)
         return out
     end
 
+    if offScreen(self, camera) then
+        if counts then
+            counts.offscreen = (counts.offscreen or 0) + 1
+        end
+        return out
+    end
+
     local sqrt = math.sqrt
+    local model = self.model
+    faceNormals(model)
 
-    -- 1. project every vertex once; screen[i] is the 2D point for vertices[i]
-    local screen = {}
-    local world = {}
-    for i, vertex in ipairs(self.model.vertices) do
-        local p = Vec3.scale(vertex, self.scale)
-        p = Vec3.rotateY(p, self.angleY)
-        p = Vec3.rotateX(p, self.angleX)
-        p = Vec3.rotateZ(p, self.angleZ)
+    -- 1. the object's rotation as a matrix: where the model's x, y and z
+    -- axes end up after rotateY, rotateX, rotateZ (same order as
+    -- localToWorld), times scale. world = position + M * vertex
+    local s = self.scale
+    local ax = Vec3.rotateZ(Vec3.rotateX(Vec3.rotateY(Vec3.new(s, 0, 0), self.angleY), self.angleX), self.angleZ)
+    local ay = Vec3.rotateZ(Vec3.rotateX(Vec3.rotateY(Vec3.new(0, s, 0), self.angleY), self.angleX), self.angleZ)
+    local az = Vec3.rotateZ(Vec3.rotateX(Vec3.rotateY(Vec3.new(0, 0, s), self.angleY), self.angleX), self.angleZ)
+    local m11, m21, m31 = ax.x, ax.y, ax.z
+    local m12, m22, m32 = ay.x, ay.y, ay.z
+    local m13, m23, m33 = az.x, az.y, az.z
+    local px, py, pz = self.position.x, self.position.y, self.position.z
+    local invS = s ~= 0 and 1 / s or 0   -- to take the scale back out of normals
 
-        p = p + self.position
+    -- camera basis, for world -> camera space -> screen
+    local cam = camera.position
+    local camX, camY, camZ = cam.x, cam.y, cam.z
+    local rx, ry, rz = camera.right.x, camera.right.y, camera.right.z
+    local ux, uy, uz = camera.up.x, camera.up.y, camera.up.z
+    local fx, fy, fz = camera.forward.x, camera.forward.y, camera.forward.z
+    local focal, near = camera.f, camera.near
+    local halfW, halfH = usagi.GAME_W / 2, usagi.GAME_H / 2
 
-        local sx, sy, depth = camera:project(p)
-        if sx == nil then
-            screen[i] = false
+    -- 2. transform and project every vertex once
+    local verts = model.vertices
+    for i = 1, #verts do
+        local v = verts[i]
+        local x, y, z = v.x, v.y, v.z
+        local X = px + m11 * x + m12 * y + m13 * z
+        local Y = py + m21 * x + m22 * y + m23 * z
+        local Z = pz + m31 * x + m32 * y + m33 * z
+        wx[i], wy[i], wz[i] = X, Y, Z
+        local dx, dy, dz = X - camX, Y - camY, Z - camZ
+        local depth = dx * fx + dy * fy + dz * fz
+        if depth < near then
+            sxs[i] = false
         else
-            world[i] = p
-            screen[i] = { x = sx, y = sy, z = depth}
+            sxs[i] = halfW + (dx * rx + dy * ry + dz * rz) / depth * focal
+            sys[i] = halfH - (dx * ux + dy * uy + dz * uz) / depth * focal
+            szs[i] = depth
         end
     end
 
-    -- 2. lighting inputs, read once per object
+    -- 3. lighting inputs, read once per object
     local lights = lighting.lights
     local nLights = lighting.count or #lights
     local sky, ground = lighting.ambientSky, lighting.ambientGround
     local rim = lighting.rim
-    local camPos = camera.position
+    local unlitObject = self.unlit
+    local alpha = self.alpha
 
     -- the face center is only needed by point lights and the rim
     local needCenter = rim ~= nil
@@ -225,26 +356,31 @@ function Object3d:getTriangles(camera, lighting, out, counts)
 
     local objEmissive = self.emissive and RGB.toFloats(self.emissive)
     local faceBase = RGB.toFloats(self.faceColor)
+    local n = #out
 
-    for _, f in ipairs(self.model.faces) do
-        if screen[f[1]] ~= false and screen[f[2]] ~= false and screen[f[3]] ~= false then
-            local screenA, screenB, screenC = screen[f[1]], screen[f[2]], screen[f[3]]
-            local worldA, worldB, worldC = world[f[1]], world[f[2]], world[f[3]]
+    -- 4. every face: clip, cull, light, emit
+    local faces = model.faces
+    for fi = 1, #faces do
+        local f = faces[fi]
+        local ia, ib, ic = f[1], f[2], f[3]
+        if sxs[ia] and sxs[ib] and sxs[ic] then
+            -- rotate the model-space normal (M has the scale in it, so
+            -- take it back out)
+            local mx, my, mz = f.nx, f.ny, f.nz
+            local nx = (m11 * mx + m12 * my + m13 * mz) * invS
+            local ny = (m21 * mx + m22 * my + m23 * mz) * invS
+            local nz = (m31 * mx + m32 * my + m33 * mz) * invS
 
-            local normal = Vec3.normalize(Vec3.cross(worldB - worldA, worldC - worldA))
-            local toCamera = camera.position - worldA
-            local visible = Vec3.dot(normal, toCamera) > 0
-
-            if visible then
-                local nx, ny, nz = normal.x, normal.y, normal.z
+            local wax, way, waz = wx[ia], wy[ia], wz[ia]
+            if nx * (camX - wax) + ny * (camY - way) + nz * (camZ - waz) > 0 then
                 local material = f.material
-                local unlit = self.unlit or (material and material.unlit)
+                local unlit = unlitObject or (material and material.unlit)
 
                 local cx, cy, cz
                 if needCenter then
-                    cx = (worldA.x + worldB.x + worldC.x) / 3
-                    cy = (worldA.y + worldB.y + worldC.y) / 3
-                    cz = (worldA.z + worldB.z + worldC.z) / 3
+                    cx = (wax + wx[ib] + wx[ic]) / 3
+                    cy = (way + wy[ib] + wy[ic]) / 3
+                    cz = (waz + wz[ib] + wz[ic]) / 3
                 end
 
                 -- light falling on the face (lr, lg, lb), starting from the
@@ -260,9 +396,10 @@ function Object3d:getTriangles(camera, lighting, out, counts)
                         local light = lights[i]
                         local amount = 0
                         if light.type == "point" then
-                            local dx = light.position.x - cx
-                            local dy = light.position.y - cy
-                            local dz = light.position.z - cz
+                            local lp = light.position
+                            local dx = lp.x - cx
+                            local dy = lp.y - cy
+                            local dz = lp.z - cz
                             local dist = sqrt(dx * dx + dy * dy + dz * dz)
                             -- dist 0: the light sits on the face; skip it
                             if dist > 0 and dist < light.range then
@@ -301,7 +438,7 @@ function Object3d:getTriangles(camera, lighting, out, counts)
                 if rim and not unlit then
                     -- brightest where the face is edge-on to the camera
                     -- (the silhouette), and only on edges facing rim.unitDir
-                    local vx, vy, vz = camPos.x - cx, camPos.y - cy, camPos.z - cz
+                    local vx, vy, vz = camX - cx, camY - cy, camZ - cz
                     local len = sqrt(vx * vx + vy * vy + vz * vz)
                     local rd = rim.unitDir
                     local side = nx * rd.x + ny * rd.y + nz * rd.z
@@ -316,12 +453,12 @@ function Object3d:getTriangles(camera, lighting, out, counts)
                     end
                 end
 
-                local tri = {
-                    a = screenA, b = screenB, c = screenC,
-                    depth = (screenA.z + screenB.z + screenC.z) / 3,
-                    normal = normal,
-                    alpha = self.alpha,
-                }
+                local tri = newTri()
+                tri.ax, tri.ay = sxs[ia], sys[ia]
+                tri.bx, tri.by = sxs[ib], sys[ib]
+                tri.cx, tri.cy = sxs[ic], sys[ic]
+                tri.depth = (szs[ia] + szs[ib] + szs[ic]) / 3
+                tri.alpha = alpha
 
                 if f.uv then
                     -- textured: the renderer multiplies each texel by tint
@@ -345,7 +482,8 @@ function Object3d:getTriangles(camera, lighting, out, counts)
                     tri.color = finalColor(base, lr, lg, lb, er, eg, eb)
                 end
 
-                table.insert(out, tri)
+                n = n + 1
+                out[n] = tri
             elseif counts then
                 counts.culled = counts.culled + 1
             end

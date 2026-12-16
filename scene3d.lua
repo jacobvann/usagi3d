@@ -32,6 +32,7 @@ local Object3d = require("usagi3d.object3d")
 local Renderer = require("usagi3d.renderer")
 local Models = require("usagi3d.models")
 local Particles = require("usagi3d.particles")
+local Timing = require("usagi3d.timing")
 
 local Scene3d = {}
 Scene3d.__index = Scene3d
@@ -143,6 +144,7 @@ function Scene3d.new(options)
     scene.particles = Particles.new()   -- scene.particles:emit({ ... })
     scene.colliders = {}     -- reused by the collision pass
     scene.tris = {}          -- triangle list, reused every frame
+    scene.timing = Timing.new()   -- phase times for the stats overlay (timing.lua)
     scene.frameStats = { culled = 0, clipped = 0,    -- filled by draw()
                          lights = 0, objects = 0, objectLights = 0 }
 
@@ -385,7 +387,11 @@ end
 
 -- order: systems, objects, collisions, then adds/removals are applied.
 -- Spawns and removals during any of these are deferred to the end.
+-- Each phase is timed into self.timing (timing.lua): update, and its
+-- parts systems, objects, collide, particles.
 function Scene3d:update(dt)
+    local timing = self.timing
+    local t0 = Timing.now()
     self.camera:update(dt)
 
     self.updating = true
@@ -395,6 +401,7 @@ function Scene3d:update(dt)
             system:update(dt, self)
         end
     end
+    local t1 = Timing.now()
 
     -- # is read once: objects added during the loop wait in pendingAdds
     local objects = self.objects
@@ -408,7 +415,10 @@ function Scene3d:update(dt)
         end
     end
 
+    local t2 = Timing.now()
+
     self:collide()
+    local t3 = Timing.now()
 
     self.updating = false
 
@@ -416,6 +426,14 @@ function Scene3d:update(dt)
 
     self:flushAdds()
     self:flushRemovals()
+    local t4 = Timing.now()
+
+    Timing.add(timing, "update", t4 - t0)
+    Timing.add(timing, "systems", t1 - t0)
+    Timing.add(timing, "objects", t2 - t1)
+    Timing.add(timing, "collide", t3 - t2)
+    Timing.add(timing, "particles", t4 - t3)   -- includes adding / removing objects
+    Timing.tick(timing, dt)
 end
 
 -- collision pass: every pair of live objects with a collide hook whose
@@ -475,7 +493,11 @@ function Scene3d:viewBounds(z)
     return b
 end
 
+-- Each phase is timed into self.timing: draw, and its parts prep
+-- (clear, background, lights), transform (project, cull, light every
+-- object + particles), sort, raster (gfx calls, textured pixels), hud.
 function Scene3d:draw()
+    local t0 = Timing.now()
     gfx.clear(self.background)   -- later: sky (plan section H)
 
     -- 2D behind everything: star fields, backdrops
@@ -485,7 +507,9 @@ function Scene3d:draw()
         end
     end
 
-    -- reuse one triangle list instead of making a new table every frame
+    -- reuse one triangle list instead of making a new table every frame,
+    -- and the triangle entries in it (Object3d's pool)
+    Object3d.beginFrame()
     local tris = self.tris
     for i = #tris, 1, -1 do
         tris[i] = nil
@@ -493,7 +517,7 @@ function Scene3d:draw()
 
     -- per-frame counts for the stats overlay (one table, reused)
     local frame = self.frameStats
-    frame.culled, frame.clipped = 0, 0
+    frame.culled, frame.clipped, frame.offscreen = 0, 0, 0
     frame.objects, frame.objectLights = 0, 0
 
     -- this frame's lights: the scene's, plus one per object carrying a light
@@ -539,6 +563,7 @@ function Scene3d:draw()
         rim.unitDir = Vec3.normalize(rim.direction)
     end
     lighting.rim = rim
+    local t1 = Timing.now()
 
     for _, obj in ipairs(self.objects) do
         if not obj.removed and not obj.hidden then
@@ -550,8 +575,10 @@ function Scene3d:draw()
     end
 
     self.particles:appendTo(tris, self.camera)
+    local t2 = Timing.now()
 
     self.renderer:draw(tris)
+    local t3 = Timing.now()
 
     -- 2D on top: HUDs
     for _, system in ipairs(self.systems) do
@@ -559,6 +586,15 @@ function Scene3d:draw()
             system:draw(self)
         end
     end
+    local t4 = Timing.now()
+
+    local timing = self.timing
+    Timing.add(timing, "draw", t4 - t0)
+    Timing.add(timing, "prep", t1 - t0)
+    Timing.add(timing, "transform", t2 - t1)
+    Timing.add(timing, "sort", self.renderer.sortTime or 0)
+    Timing.add(timing, "raster", self.renderer.rasterTime or 0)
+    Timing.add(timing, "hud", t4 - t3)
 end
 
 -- fill list with the frame's lights that can reach obj; returns how many.

@@ -1,5 +1,6 @@
 -- Renderer: sorts every triangle in the frame and draws them
 -- maybe will light them as well
+local Timing = require("usagi3d.timing")
 local RGB = require("usagi3d.RGB")
 local Texture = require("usagi3d.texture")
 
@@ -33,9 +34,9 @@ end
 -- Affine (no perspective correction): fine for small triangles; large ones
 -- seen at an angle will show the texture "swimming" (PS1 look).
 function Renderer:drawTextured(t)
-    local ax, ay = t.a.x, t.a.y
-    local bx, by = t.b.x, t.b.y
-    local cx, cy = t.c.x, t.c.y
+    local ax, ay = t.ax, t.ay
+    local bx, by = t.bx, t.by
+    local cx, cy = t.cx, t.cy
 
     local area = edge(ax, ay, bx, by, cx, cy)
     if area == 0 then
@@ -93,21 +94,26 @@ function Renderer:drawTextured(t)
 end
 
 -- given a list of triangles, sort and draw them
--- each triangle has a, b, c screen points (x, y, z), a depth (average z),
--- and either
+-- each triangle has screen corners ax, ay, bx, by, cx, cy, a depth
+-- (average camera-space z), and either
 --   color                  flat fill
 --   point = true           a dot: x, y (screen), radius (pixels), color,
 --                          alpha (optional)
 --   uvA, uvB, uvC, tint    textured; color (optional) is filled first as
 --                          an underlay for transparent texels; emissive
 --                          (optional) is added to every texel
+-- sets self.sortTime / self.rasterTime (seconds, os.clock) for the
+-- stats overlay: sorting the list, and the gfx calls + textured pixels
 function Renderer:draw(drawList)
     self.drawnTriangles = 0
     self.drawnPoints = 0
     self.texturedPixels = 0
 
     -- painter's algorithm: farthest first
+    local t0 = Timing.now()
     table.sort(drawList, function(p, q) return p.depth > q.depth end)
+    local t1 = Timing.now()
+    self.sortTime = t1 - t0
 
     for _, t in ipairs(drawList) do
         if t.point then
@@ -120,10 +126,7 @@ function Renderer:draw(drawList)
             self.drawnPoints = self.drawnPoints + 1
         elseif t.color then
             self.drawnTriangles = self.drawnTriangles + 1
-            gfx.tri_fill(t.a.x, t.a.y,
-                         t.b.x, t.b.y,
-                         t.c.x, t.c.y,
-                         t.color, t.alpha)
+            gfx.tri_fill(t.ax, t.ay, t.bx, t.by, t.cx, t.cy, t.color, t.alpha)
         end
         if t.uvA then
             if not t.color then
@@ -132,6 +135,7 @@ function Renderer:draw(drawList)
             self:drawTextured(t)
         end
     end
+    self.rasterTime = Timing.now() - t1
 end
 
 return Renderer

@@ -23,7 +23,7 @@
 -- registry) and the top of main.lua, but not _init.
 
 local usagi3d = {
-    VERSION = "0.1.0",
+    VERSION = "0.2.0",
 
     -- core
     Vec3 = require("usagi3d.vec3"),
@@ -39,6 +39,7 @@ local usagi3d = {
     StatsOverlay = require("usagi3d.statsoverlay"),
     Boot = require("usagi3d.boot"),
     Config = require("usagi3d.config"),
+    Timing = require("usagi3d.timing"),
 
     -- extras
     Sound = require("usagi3d.sound"),
